@@ -387,6 +387,7 @@ def main_bot_loop() -> None:
 
     # Ticket memória
     aktív_trade_ticket_memoria = None
+    utolso_risklock_log_ideje = datetime.min
 
     while True:
         try:
@@ -753,10 +754,14 @@ def main_bot_loop() -> None:
                     elif vedohalo_mar_aktiv:
                         print(f"🛡️ [RISK LOCK] Már aktív (#{pos.ticket}, SL: {pos.sl:.2f}).")
                     else:
-                        print(
-                            f"⏳ [RISK LOCK] Várás... Ár: {aktualis_ar:.2f} | "
-                            f"Cél: {rrr_celara:.2f} | Hiányzik: {abs(rrr_celara - aktualis_ar):.2f}"
-                        )
+                        # JAVÍTVA: Az árva zárójel kitörölve, a behúzások pontosak!
+                        mostani_ido = datetime.now()
+                        if mostani_ido - utolso_risklock_log_ideje >= timedelta(minutes=1):
+                            print(
+                                f"⏳ [RISK LOCK] Várás... Ár: {aktualis_ar:.2f} | "
+                                f"Cél: {rrr_celara:.2f} | Hiányzik: {abs(rrr_celara - aktualis_ar):.2f}"
+                            )
+                            utolso_risklock_log_ideje = mostani_ido
 
                 time.sleep(3)
 
