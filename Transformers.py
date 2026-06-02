@@ -620,7 +620,7 @@ def main_bot_loop() -> None:
 
                     # BELÉPÉSI LOGIKA
                     if not spread_too_wide:
-                        fix_teszt_lot = 0.04
+                        fix_teszt_lot = 0.05
 
                         if long_probability >= LONG_THRESHOLD and trend_direction == "LONG":
                             print(f"\n🚀 [LONG JEL] AI: {long_probability*100:.1f}% | Trend: LONG")
