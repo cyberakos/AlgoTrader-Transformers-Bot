@@ -431,6 +431,23 @@ def main_bot_loop() -> None:
                         realizalt_pnl = last_deal.profit + last_deal.commission + last_deal.swap
                         
                         print(f"📊 [ZÁRÁS INFÓ] Ticket: {last_deal.ticket} | Realizált eredmény: ${realizalt_pnl:.2f}")
+
+                        esemeny_tipus = "TRADE_CLOSE_PROFIT" if realizalt_pnl >= 0 else "TRADE_CLOSE_LOSS"
+                        log_to_csv(
+                            event_type=esemeny_tipus, 
+                            price=last_deal.price, 
+                            long_prob=0.0, 
+                            short_prob=0.0, 
+                            trend="N/A", 
+                            spread=0.0, 
+                            atr=0.0, 
+                            volume=0.0,
+                            balance=mt5.account_info().balance if mt5.account_info() else 0.0, 
+                            pnl=realizalt_pnl, 
+                            ticket=last_deal.ticket, 
+                            lot=last_deal.volume, 
+                            comment=f"Pozíció lezárva a bróker által. Nettó PnL: ${realizalt_pnl:.2f}"
+                        )
                         
                         # Ha a trade nettó veszteséggel zárult -> Kíméletlen 1 órás lakat a VPS órája szerint
                         if realizalt_pnl < 0:
