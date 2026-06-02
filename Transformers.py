@@ -351,6 +351,7 @@ def main_bot_loop() -> None:
 
     limites_ertesites_elküldve = False
     utolso_kötés_gyertya_ideje = ""
+    utolso_push_gyertya_ideje = ""
     
     eredeti_sl_memoria = {}
     piheno_vege_idopont = None
@@ -494,18 +495,28 @@ def main_bot_loop() -> None:
                     trend_direction = get_hibrid_trend_direction(MT5_SYMBOL)
                     spread_status = "TÁG (BLOKKOLVA)" if spread_too_wide else f"{current_spread:.1f} pont"
 
-                    # 📱 MONITORING PUSH ÉRTESÍTÉS MINDEN 15 PERCES GYERTYAZÁRÁSKOR
-                    push_title = f"📊 AI Monitor — {current_candle_str}"
-                    push_message = (
-                        f"🟡 XAUUSD Ár: {tick.bid:.2f}\n"
-                        f"🟢 AI LONG: {long_probability*100:.2f}%\n"
-                        f"🔴 AI SHORT: {short_probability*100:.2f}%\n"
-                        f"📐 Trendirány: {trend_direction}\n"
-                        f"⚖️ Spread: {spread_status}\n\n"
-                        f"🎯 Küszöb: 75.00% (EMA egyezés szükséges)"
-                    )
-                    send_notification(push_title, push_message)
-                    print(f"📱 [PUSH SENT] 15m statisztika kiküldve. (L: {long_probability*100:.1f}% | S: {short_probability*100:.1f}%)")
+                    # 📱 MONITORING PUSH ÉRTESÍTÉS (Szigorúan csak egyszer 15 percenként a telefonra)
+                    if utolso_push_gyertya_ideje != current_candle_str:
+                        push_title = f"📊 AI Monitor — {current_candle_str}"
+                        push_message = (
+                            f"🟡 XAUUSD Ár: {tick.bid:.2f}\n"
+                            f"🟢 AI LONG: {long_probability*100:.2f}%\n"
+                            f"🔴 AI SHORT: {short_probability*100:.2f}%\n"
+                            f"📐 Trendirány: {trend_direction}\n"
+                            f"⚖️ Spread: {spread_status}\n\n"
+                            f"🎯 Küszöb: {LONG_THRESHOLD*100:.1f}% (EMA egyezés szükséges)"
+                        )
+                        send_notification(push_title, push_message)
+                        print(f"📱 [PUSH SENT] 15m statisztika kiküldve a telefonra. (L: {long_probability*100:.1f}% | S: {short_probability*100:.1f}%)")
+                        
+                        utolso_push_gyertya_ideje = current_candle_str
+
+                    # 💻 ⭐ JAVÍTÁS: A CMD MONITORING SZIGORÚAN CSAK 5 PERCENKÉNT ÍR KI ÁLLAPOTOT
+                    mostani_ido = datetime.now()
+                    # Ha még soha nem írt ki semmit, vagy eltelt legalább 5 perc az utolsó kiírás óta
+                    if 'utolso_cmd_kiiras_ideje' not in locals() or mostani_ido - utolso_cmd_kiiras_ideje >= timedelta(minutes=5):
+                        print(f"🔍 [CMD MONITOR] Gyertya: {current_candle_str} | Aktuális ár: {tick.bid:.2f} | AI L: {long_probability*100:.1f}% | S: {short_probability*100:.1f}% | Trend: {trend_direction}")
+                        utolso_cmd_kiiras_ideje = mostani_ido
 
                     if not spread_too_wide:
                         fix_teszt_lot = 0.04 
@@ -516,7 +527,6 @@ def main_bot_loop() -> None:
                             
                             open_position(mt5.ORDER_TYPE_BUY, tick.ask, df_live["ATR"].iloc[-1], fix_teszt_lot)
                             
-                            # ⭐ JAVÍTÁS: Lekérjük a friss nyitott pozíciót a pontos Ticket ID bejegyzéshez
                             time.sleep(0.5)
                             fresh_positions = mt5.positions_get(symbol=MT5_SYMBOL)
                             fresh_robot_pos = [p for p in fresh_positions if p.magic == 123456] if fresh_positions else []
@@ -531,7 +541,6 @@ def main_bot_loop() -> None:
                             
                             open_position(mt5.ORDER_TYPE_SELL, tick.bid, df_live["ATR"].iloc[-1], fix_teszt_lot)
                             
-                            # ⭐ JAVÍTÁS: Lekérjük a friss nyitott pozíciót a pontos Ticket ID bejegyzéshez
                             time.sleep(0.5)
                             fresh_positions = mt5.positions_get(symbol=MT5_SYMBOL)
                             fresh_robot_pos = [p for p in fresh_positions if p.magic == 123456] if fresh_positions else []
