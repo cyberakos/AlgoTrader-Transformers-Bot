@@ -56,7 +56,7 @@ A projekt fő célja: **FTMO, Funding Pips és hasonló prop trading kihívások
 ```
 ftmo-scalper-bot/
 │
-├── Transformers.py         # Fő bot fájl (v12.4 verzió)
+├── Transformers.py               # Fő bot fájl (v12.4 verzió)
 ├── FTMO_Bot_Aktiv_Log_2026.csv   # Automatikusan generált pontosvesszős kereskedési napló
 ├── requirements.txt              # Python függőségek
 └── README.md                     # Ez a fájl
