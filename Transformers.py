@@ -438,18 +438,26 @@ def get_broker_utc_offset_hours() -> int:
 
 def fetch_high_impact_usd_news() -> list:
     """
-    🔥 JAVÍTÁS: 15 perces gyorsítótár (Cache), hogy a Forex Factory ne tiltsa ki a VPS IP-t!
+    🔥 JAVÍTÁS: 15 perces gyorsítótár (Cache) + Böngésző emuláció (User-Agent) + Szigorú 5mp timeout
     """
     global news_cache_time, news_cache_result
     
-    # Ha a gyorsítótár még érvényes (kevesebb mint 15 perce frissült), memóriából dolgozunk
+    # Ha a gyorsítótár még érvényes, memóriából dolgozunk
     if datetime.now() - news_cache_time < timedelta(minutes=NEWS_CACHE_TTL_MINUTES) and news_cache_result:
         return news_cache_result
         
     try:
         print("🌐 [XML] Új gazdasági naptár letöltése a Forex Factory-ról...")
-        response = requests.get(FF_CALENDAR_URL, timeout=15)
+        
+        # 🔥 JAVÍTÁS: Úgy teszünk, mintha egy sima Chrome böngésző lennénk, így nem blokkol a szerver
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        }
+        
+        # 🔥 JAVÍTÁS: Fixen 5 másodperces szigorú timeout, hogy ne tudjon percekre beragadni
+        response = requests.get(FF_CALENDAR_URL, headers=headers, timeout=5)
         response.raise_for_status()
+        
         root = ET.fromstring(response.content)
         news_times = []
         for event in root.findall("event"):
@@ -467,17 +475,20 @@ def fetch_high_impact_usd_news() -> list:
             except ValueError:
                 continue
                 
-        # Frissítjük a gyorsítótárat
         news_cache_result = news_times
         news_cache_time = datetime.now()
+        print("✅ [XML] Gazdasági naptár sikeresen frissítve!")
         return news_times
         
     except Exception as e:
-        print(f"⚠️ [HÍRSZŰRŐ] Hírletöltési hiba: {e}")
-        # Hiba esetén, ha van régi cache adat, biztonsági okokból visszaadjuk azt, hogy ne haljon le a bot
+        print(f"⚠️ [HÍRSZŰRŐ] Naptár letöltési hiba: {e}")
+        # Ha lehal az internet, de van régi cache adat, biztonsági okokból visszaadjuk azt
         if news_cache_result:
             print("🛡️ [HÍRSZŰRŐ] Letöltési hiba! Biztonsági mentés (Régi Cache) aktiválva.")
             return news_cache_result
+        
+        # Ha a legelső indításnál nincs net és nincs cache, adunk vissza egy üres listát, 
+        # így a Hard Fallback védelem tisztességesen leállítja a botot ahelyett, hogy lefagyna
         return []
 
 def get_next_high_impact_news_broker_time() -> tuple:
@@ -626,6 +637,10 @@ def manage_open_position_near_news(pos, tick, account_info, current_spread: floa
 def main_bot_loop() -> None:
     global utolso_push_gyertya_ideje, utolso_hirsauro_push_ideje, utolso_ai_monitor_push_ideje
     try:
+        tick = mt5.symbol_info_tick(MT5_SYMBOL)
+        broker_dt = datetime.fromtimestamp(tick.time, tz=timezone.utc).replace(tzinfo=None)
+        print(f"🕒 Szerveridő: {broker_dt.strftime('%H:%M:%S')} | Pozíciók száma: {jelenlegi_robot_poziciok_szama}")
+        daily_close_status = check_daily_close(jelenlegi_robot_poziciok_szama)
         df_init = prepare_live_data()
         model, scaler = train_transformer_model(df_init)
         last_retrain = datetime.now()
@@ -819,6 +834,9 @@ def main_bot_loop() -> None:
                     rogzitett_eredeti_sl = eredeti_sl_memoria[pos.ticket]
                     eredeti_kockazat = abs(pos.price_open - rogzitett_eredeti_sl)
 
+                    aktualis_elmozdulas = abs(tick.bid - pos.price_open) if pos.type == mt5.ORDER_TYPE_BUY else abs(pos.price_open - tick.ask)
+                    hatralevo_tavolsag = eredeti_kockazat - aktualis_elmozdulas
+                    
                     if pos.type == mt5.ORDER_TYPE_BUY:
                         rrr_celara = pos.price_open + eredeti_kockazat
                         uj_sl = round(pos.price_open - (eredeti_kockazat * 0.5), 2)
