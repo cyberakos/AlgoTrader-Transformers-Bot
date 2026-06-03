@@ -45,10 +45,10 @@ A projekt fő célja: **FTMO és hasonló prop trading kihívások** automatizá
 - **5 percenkénti CMD konzol napló** (nem spammel)
 - Teljes **CSV adatnapló** minden eseményről (Excel/PowerBI kompatibilis, pontosvesszős formátum)
 
-```
+---
 ## 📁 Fájlstruktúra
 
-
+```
 ftmo-scalper-bot/
 │
 ├── bot.py                        # Fő bot fájl
@@ -56,7 +56,7 @@ ftmo-scalper-bot/
 ├── requirements.txt              # Python függőségek
 └── README.md                     # Ez a fájl
 ```
-
+---
 ## 🚀 Telepítés és indítás
 
 ### 1. Előfeltételek
@@ -90,6 +90,7 @@ python bot.py
 ---
 
 ## 📈 Kereskedési logika – döntési fa
+```
 Minden 15 másodpercben:
 │
 ├── Hétvége? → Alvás 1 óra
@@ -108,7 +109,7 @@ Minden 15 másodpercben:
 │   └── EMA50 trend egyezik?
 │       └── Spread OK? → POZÍCIÓ NYITÁS
 └── Push monitor küldés (15 percenként)
-
+```
 ---
 
 ## 📊 CSV Napló struktúra
