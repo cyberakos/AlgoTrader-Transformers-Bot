@@ -466,7 +466,7 @@ def main_bot_loop() -> None:
                 zaras_oka = "ISMERETLEN"
 
                 # 🚨 FIX: A helyi idő helyett a tick szerveridejét használjuk, és kitágítjuk 30 percre
-                server_time_now = datetime.fromtimestamp(tick.time)
+                server_time_now = datetime.fromtimestamp(tick.time, tz=timezone.utc).replace(tzinfo=None)
                 server_time_past = server_time_now - timedelta(minutes=30)
 
                 history_deals = mt5.history_deals_get(server_time_past, server_time_now)
@@ -512,22 +512,21 @@ def main_bot_loop() -> None:
                     comment=f"Zárás oka: {zaras_oka} | Nettó PnL: ${realizalt_pnl:.2f}"
                 )
 
-                # Cooldown döntés
+                # Cooldown döntés – minden zárás után 1 óra pihenő
+                piheno_vege_idopont = datetime.utcnow() + timedelta(hours=1)
+                feloldas_str = piheno_vege_idopont.strftime('%H:%M:%S')
+
                 if zaras_oka == "TP" or (zaras_oka == "TP_VAGY_PROFIT" and realizalt_pnl > 0.0):
-                    piheno_vege_idopont = datetime.now() + timedelta(minutes=15)
                     piheno_ok = "TP"
-                    feloldas_str = piheno_vege_idopont.strftime('%H:%M:%S')
-                    print(f"✅ [COOLDOWN] TP/Profit zárás! 15 PERCES pihenő. Feloldás: {feloldas_str}")
+                    print(f"✅ [COOLDOWN] TP/Profit zárás! 1 ÓRÁS pihenő. Feloldás: {feloldas_str}")
                     send_notification(
-                        "✅ 15 Perces Pihenő – TP Zárás",
+                        "✅ 1 Órás Pihenő – TP Zárás",
                         f"Profitos zárás (ok: {zaras_oka})\n"
                         f"Realizált PnL: ${realizalt_pnl:.2f}\n"
-                        f"Bot pihen. Feloldás: {feloldas_str}"
+                        f"Bot pihen 1 órát. Feloldás: {feloldas_str}"
                     )
                 else:
-                    piheno_vege_idopont = datetime.now() + timedelta(hours=1)
                     piheno_ok = "SL"
-                    feloldas_str = piheno_vege_idopont.strftime('%H:%M:%S')
                     print(f"🚨 [COOLDOWN] Védelmi zárolás! 1 ÓRÁS passzív mód. Feloldás: {feloldas_str}")
                     send_notification(
                         "🚨 1 Órás Cooldown – SL / Védelmi Zárás",
