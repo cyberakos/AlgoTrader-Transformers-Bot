@@ -51,7 +51,7 @@ A projekt fő célja: **FTMO és hasonló prop trading kihívások** automatizá
 ```
 ftmo-scalper-bot/
 │
-├── bot.py                        # Fő bot fájl
+├── Transformers.py               # Fő bot fájl
 ├── FTMO_Bot_Aktiv_Log_2026.csv   # Automatikusan generált kereskedési napló
 ├── requirements.txt              # Python függőségek
 └── README.md                     # Ez a fájl
@@ -70,7 +70,7 @@ pip install MetaTrader5 tensorflow scikit-learn pandas numpy requests python-dot
 ```
 
 ### 3. Konfiguráció
-A `bot.py` tetején lévő konstansok szerkesztésével konfigurálható:
+A `Transformers.py` tetején lévő konstansok szerkesztésével konfigurálható:
 
 ```python
 PUSHOVER_USER_KEY  = "..."     # Pushover felhasználói kulcs
@@ -84,7 +84,7 @@ MAX_SPREAD_POINTS  = 80       # Maximális elfogadható spread (pont)
 
 ### 4. Bot indítása
 ```bash
-python bot.py
+python Transformers.py
 ```
 
 ---
