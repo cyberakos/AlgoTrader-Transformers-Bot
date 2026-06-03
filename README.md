@@ -53,14 +53,14 @@ A projekt fő célja: **FTMO, Funding Pips és hasonló prop trading kihívások
 
 ---
 ## 📁 Fájlstruktúra
-``
+```
 ftmo-scalper-bot/
 │
 ├── Transformers.py         # Fő bot fájl (v12.4 verzió)
 ├── FTMO_Bot_Aktiv_Log_2026.csv   # Automatikusan generált pontosvesszős kereskedési napló
 ├── requirements.txt              # Python függőségek
 └── README.md                     # Ez a fájl
-``
+```
 ---
 ## 🚀 Telepítés és indítás
 
@@ -145,7 +145,7 @@ A bot minden éles piaci eseményt rögzít a `FTMO_Bot_Aktiv_Log_2026.csv` fáj
 | **Napi_PnL_\$** | Az adott napon addig realizált nettó eredmény dollárban (swap és jutalék levonva) |
 | **Megjegyzés** | Részletes kiegészítő adatok (pl. zárás pontos oka, hírszűrő fázis megnevezése) |
 
-##🔧 Technikai részletek
+## 🔧 Technikai részletek
 AI Modell architektúra
 Input: 24 × 6 (LOOKBACK × features)
 
@@ -170,7 +170,7 @@ Matematikai RRR arány = 1 : 1.615
 
 Új módosított SL szint: nyitóár ∓ (SL távolság × 0.5)
 
-##⚠️ Fontos figyelmeztetések
+## ⚠️ Fontos figyelmeztetések
 KOCKÁZATI NYILATKOZAT: Ez a szoftver kizárólag oktatási, kutatási és egyéni fejlesztési célokat szolgál. Az automatizált nagyfrekvenciás kereskedés rendkívül magas anyagi kockázattal jár. A múltbeli szimulált teljesítmény nem jelent garanciát a jövőbeli éles eredményekre. A szoftver használatából vagy esetleges logikai hibáiból eredő tőkecsökkenésért és számlabukásokért a fejlesztő semmilyen felelősséget nem vállal.
 
 A botot éles prop firm vizsgán való futtatás előtt mindig legalább 2-4 hétig teszteld demo környezetben.
