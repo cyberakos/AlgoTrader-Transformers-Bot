@@ -2,6 +2,7 @@ import os
 import time
 import math
 import requests
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
@@ -14,7 +15,7 @@ from sklearn.preprocessing import MinMaxScaler
 import csv
 
 # ==============================================================================
-# CONFIGURATION & BEÁLLÍTÁSOK (v11.6 - AUDITÁLT ÉJFÉLI + SZERVERIDŐ FIX)
+# CONFIGURATION & BEÁLLÍTÁSOK (v12.4 - TELJESEN AUDITÁLT PRODUKCIÓS VERZIÓ)
 # ==============================================================================
 
 PUSHOVER_USER_KEY = "ura66igt3cfbwudqkt461id4rzu7jn"
@@ -29,8 +30,27 @@ HORIZON = 12
 RETRAIN_INTERVAL_HOURS = 24
 MAX_SPREAD_POINTS = 80
 
+# --- HÍRSZŰRŐ KONSTANSOK ---
+FF_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.xml"
+NEWS_BLOCK_MINUTES_BEFORE = 5        # Belépés tiltása: hír előtt 5 perc
+NEWS_BLOCK_MINUTES_AFTER  = 5        # Belépés tiltása: hír után 5 perc
+NEWS_MONITOR_START_MINUTES = 60      # Futó pozíció monitorozás és HÍR KAPUZÁRÁS: hír előtt 60 perc
+NEWS_YOUNG_PROFIT_LOCK_SL_DIST = 1.50   # Fiatal pozíció profit-lock SL távolság ($)
+NEWS_FORCE_CLOSE_MINUTES = 15        # Kötelező / szelektív zárás: hír előtt 15 perc
+NEWS_OLD_POSITION_HOURS = 5.0        # Öreg/fiatal határvonal: 5 óra
+
+# Globális push és naptár memória regisztrációk a spamelés és kitiltás ellen
+utolso_hirsauro_push_ideje = ""
+utolso_push_gyertya_ideje = ""
+utolso_ai_monitor_push_ideje = datetime.min  
+
+# 🔥 FIX: Globális gyorsítótár változók az XML túlterhelés ellen
+news_cache_time = datetime.min
+news_cache_result = []
+NEWS_CACHE_TTL_MINUTES = 15
+
 print("==================================================================")
-print("🤖 FTMO SCALPER BOT v11.6 [AUDITÁLT ÉJFÉLI + SZERVERIDŐ FIX]")
+print("🤖 FTMO SCALPER BOT v12.4 [TELJESEN AUDITÁLT PRODUKCIÓS VERZIÓ]")
 print("==================================================================")
 
 # ------------------------------------------------------------------------------
@@ -246,26 +266,25 @@ def check_ftmo_limits() -> tuple:
                     if not closed_successfully:
                         send_notification(
                             "🚨 KRITIKUS: Vészfék sikertelen!",
-                            f"A #{pos.ticket} pozíció zárása 10 próbálkozás után is meghiúsult!\n"
-                            f"Azonnal avatkozz be manuálisan!"
+                            f"A #{pos.ticket} pozíció zárása 10 próbálkozás után is meghiúsult!\nAzonnal avatkozz be manuálisan!"
                         )
         return "LIMIT_REACHED", total_daily_pnl
     return "SAFE", total_daily_pnl
 
 # ------------------------------------------------------------------------------
-# PÉNTEK ESTI ZÁRÁS VÉDELEM
+# HÉTKÖZNAPI NAPVÉGI VÉDELEM (Hétfőtől Csütörtökig 23:30-kor HARD CLOSE)
 # ------------------------------------------------------------------------------
-def check_friday_close() -> str:
+def check_daily_close(jelenlegi_robot_poziciok_szama: int) -> str:
     tick = mt5.symbol_info_tick(MT5_SYMBOL)
-    if tick is None:
-        return "NORMAL"
-    server_utc = datetime.fromtimestamp(tick.time, tz=timezone.utc).replace(tzinfo=None)
-    if server_utc.weekday() != 4:
-        return "NORMAL"
+    if tick is None: return "NORMAL"
+    
+    broker_dt = datetime.fromtimestamp(tick.time, tz=timezone.utc).replace(tzinfo=None)
+    if broker_dt.weekday() > 3: return "NORMAL" 
 
-    current_minutes = server_utc.hour * 60 + server_utc.minute
-    soft_close_start = 1165
-    hard_close_start = 1225
+    current_minutes = broker_dt.hour * 60 + broker_dt.minute
+    
+    block_entry_start = 1350  # 22:30
+    hard_close_start  = 1410  # 23:30
 
     positions = mt5.positions_get(symbol=MT5_SYMBOL)
     robot_positions = [p for p in positions if p.magic == 123456] if positions else []
@@ -278,11 +297,56 @@ def check_friday_close() -> str:
                 close_req = {
                     "action": mt5.TRADE_ACTION_DEAL, "symbol": pos.symbol, "volume": pos.volume,
                     "type": close_type, "position": pos.ticket, "price": close_price,
-                    "deviation": 20, "magic": 123456, "comment": "FRIDAY HARD CLOSE",
+                    "deviation": 30, "magic": 123456, "comment": "DAILY HARD CLOSE",
                 }
                 mt5.order_send(close_req)
-                send_notification("🚨 Hard Kényszerzárás", f"A #{pos.ticket} pozíció kíméletlenül bezárva.")
+                send_notification(
+                    "🚨 DAILY HARD CLOSE", 
+                    f"Elérve a 23:30! Rollover védelem miatt elvágva: #{pos.ticket}"
+                )
+        return "DAILY_HARD_CLOSE"
+        
+    elif current_minutes >= block_entry_start:
+        if jelenlegi_robot_poziciok_szama == 0:
+            return "DAILY_BLOCK_ENTRY"
+        
+    return "NORMAL"
+
+# ------------------------------------------------------------------------------
+# PÉNTEK ESTI ZÁRÁS VÉDELEM
+# ------------------------------------------------------------------------------
+def check_friday_close(jelenlegi_robot_poziciok_szama: int) -> str:
+    tick = mt5.symbol_info_tick(MT5_SYMBOL)
+    if tick is None: return "NORMAL"
+        
+    broker_dt = datetime.fromtimestamp(tick.time, tz=timezone.utc).replace(tzinfo=None)
+    if broker_dt.weekday() != 4: return "NORMAL"
+
+    current_minutes = broker_dt.hour * 60 + broker_dt.minute
+    
+    soft_close_start = 1365  # 22:45
+    hard_close_start = 1410  # 23:30
+
+    positions = mt5.positions_get(symbol=MT5_SYMBOL)
+    robot_positions = [p for p in positions if p.magic == 123456] if positions else []
+
+    if current_minutes >= hard_close_start:
+        if robot_positions:
+            for pos in robot_positions:
+                close_price = tick.bid if pos.type == mt5.ORDER_TYPE_BUY else tick.ask
+                close_type = mt5.ORDER_TYPE_SELL if pos.type == mt5.ORDER_TYPE_BUY else mt5.ORDER_TYPE_BUY
+                close_req = {
+                    "action": mt5.TRADE_ACTION_DEAL, "symbol": pos.symbol, "volume": pos.volume,
+                    "type": close_type, "position": pos.ticket, "price": close_price,
+                    "deviation": 30, "magic": 123456, "comment": "FRIDAY HARD CLOSE",
+                }
+                mt5.order_send(close_req)
+                send_notification(
+                    "🚨 HÉTVÉGI HARD CLOSE", 
+                    f"A bróker terminál elérte a 23:30-at! Pozíció lezárva: #{pos.ticket}"
+                )
         return "HARD_CLOSE"
+        
     elif current_minutes >= soft_close_start:
         if robot_positions:
             for pos in robot_positions:
@@ -295,22 +359,20 @@ def check_friday_close() -> str:
                         "deviation": 20, "magic": 123456, "comment": "FRIDAY SOFT CLOSE",
                     }
                     mt5.order_send(close_req)
-                    send_notification("✅ Soft Zárás Sikeres", f"A #{pos.ticket} pozíció kimenekítve.")
-        return "SOFT_CLOSE"
+                    send_notification("✅ Pénteki Soft Zárás", f"A #{pos.ticket} profitos pozíció kimentve.")
+        
+        if jelenlegi_robot_poziciok_szama == 0:
+            return "SOFT_CLOSE"
+        
     return "NORMAL"
 
 # ------------------------------------------------------------------------------
 # POZÍCIÓ NYITÁS
-# FIX 5: Visszaadja a sikeres nyitás sl és tp értékeit is a CSV loghoz
 # ------------------------------------------------------------------------------
 def open_position(order_type, price: float, atr: float, lot_size: float,
                   sl_mult: float = 1.3, tp_mult: float = 2.1,
                   long_prob: float = 0.0, short_prob: float = 0.0,
                   trend: str = "N/A") -> tuple:
-    """
-    Visszatér: (sikeres: bool, sl: float, tp: float)
-    Sikertelen nyitásnál: (False, 0.0, 0.0)
-    """
     sl_distance = atr * sl_mult
     tp_distance = atr * tp_mult
 
@@ -330,7 +392,7 @@ def open_position(order_type, price: float, atr: float, lot_size: float,
     request = {
         "action": mt5.TRADE_ACTION_DEAL, "symbol": MT5_SYMBOL, "volume": lot_size,
         "type": order_type, "price": price, "sl": sl, "tp": tp,
-        "deviation": 10, "magic": 123456, "comment": "TRANSFORMER v11.6",
+        "deviation": 10, "magic": 123456, "comment": "TRANSFORMER v12.4",
         "type_time": mt5.ORDER_TIME_GTC, "type_filling": filling_type,
     }
     try:
@@ -343,28 +405,226 @@ def open_position(order_type, price: float, atr: float, lot_size: float,
     if result.retcode == mt5.TRADE_RETCODE_DONE:
         send_notification(
             "🎯 TRANSFORMER NYITÁS",
-            f"Irány: {label}\n"
-            f"Árfolyam: {price:.2f}\n"
-            f"SL: {sl:.2f} | TP: {tp:.2f} | Lot: {lot_size}\n"
-            f"━━━━━━━━━━━━━━━\n"
-            f"🟢 AI Long esély:  {long_prob * 100:.1f}%\n"
-            f"🔴 AI Short esély: {short_prob * 100:.1f}%\n"
-            f"📐 Trend iránya:   {trend}"
+            f"Irány: {label}\nÁrfolyam: {price:.2f}\nSL: {sl:.2f} | TP: {tp:.2f} | Lot: {lot_size}\n"
+            f"━━━━━━━━━━━━━━━\n🟢 AI Long esély:  {long_prob * 100:.1f}%\n🔴 AI Short esély: {short_prob * 100:.1f}%\n📐 Trend iránya:   {trend}"
         )
         return True, sl, tp
     else:
         send_notification(
             "❌ Sikertelen nyitás!",
-            f"Bróker visszautasítás: {result.comment}\n"
-            f"Irány: {label} | Ár: {price:.2f}"
+            f"Bróker visszautasítás: {result.comment}\nIrány: {label} | Ár: {price:.2f}"
         )
         print(f"❌ [NYITÁS HIBA] Bróker üzenet: {result.comment}")
         return False, 0.0, 0.0
 
-# ------------------------------------------------------------------------------
-# FŐ BOT CIKLUS (v11.6)
-# ------------------------------------------------------------------------------
+
+# ==============================================================================
+# ████████████████████████████████████████████████████████████████████████████
+# HÍRSZŰRŐ MODUL (v12.4) — INTELLIGENS XML CACHE INTEGRÁCIÓVAL
+# ████████████████████████████████████████████████████████████████████████████
+# ==============================================================================
+
+def get_broker_utc_offset_hours() -> int:
+    try:
+        tick = mt5.symbol_info_tick(MT5_SYMBOL)
+        if tick is None: return 3  
+        global_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        broker_now = datetime.fromtimestamp(tick.time, tz=timezone.utc).replace(tzinfo=None)  
+        offset = round((broker_now - global_utc).total_seconds() / 3600.0)
+        return offset
+    except Exception as e:
+        print(f"⚠️ [HÍRSZŰRŐ] UTC offset hiba: {e}")
+        return 3
+
+def fetch_high_impact_usd_news() -> list:
+    """
+    🔥 JAVÍTÁS: 15 perces gyorsítótár (Cache), hogy a Forex Factory ne tiltsa ki a VPS IP-t!
+    """
+    global news_cache_time, news_cache_result
+    
+    # Ha a gyorsítótár még érvényes (kevesebb mint 15 perce frissült), memóriából dolgozunk
+    if datetime.now() - news_cache_time < timedelta(minutes=NEWS_CACHE_TTL_MINUTES) and news_cache_result:
+        return news_cache_result
+        
+    try:
+        print("🌐 [XML] Új gazdasági naptár letöltése a Forex Factory-ról...")
+        response = requests.get(FF_CALENDAR_URL, timeout=15)
+        response.raise_for_status()
+        root = ET.fromstring(response.content)
+        news_times = []
+        for event in root.findall("event"):
+            currency = event.findtext("country", "").strip().upper()
+            impact   = event.findtext("impact",  "").strip().lower()
+            date_str = event.findtext("date",    "").strip()
+            time_str = event.findtext("time",    "").strip()
+
+            if currency != "USD" or impact != "high" or not date_str or not time_str:
+                continue
+            try:
+                dt_str = f"{date_str} {time_str}"
+                dt_utc = datetime.strptime(dt_str, "%m-%d-%Y %I:%M%p")
+                news_times.append(dt_utc)
+            except ValueError:
+                continue
+                
+        # Frissítjük a gyorsítótárat
+        news_cache_result = news_times
+        news_cache_time = datetime.now()
+        return news_times
+        
+    except Exception as e:
+        print(f"⚠️ [HÍRSZŰRŐ] Hírletöltési hiba: {e}")
+        # Hiba esetén, ha van régi cache adat, biztonsági okokból visszaadjuk azt, hogy ne haljon le a bot
+        if news_cache_result:
+            print("🛡️ [HÍRSZŰRŐ] Letöltési hiba! Biztonsági mentés (Régi Cache) aktiválva.")
+            return news_cache_result
+        return []
+
+def get_next_high_impact_news_broker_time() -> tuple:
+    try:
+        tick = mt5.symbol_info_tick(MT5_SYMBOL)
+        if tick is None: return None, None
+        broker_now = datetime.fromtimestamp(tick.time, tz=timezone.utc).replace(tzinfo=None)
+        news_utc_list = fetch_high_impact_usd_news()
+        if not news_utc_list: return None, None
+        offset_hours = get_broker_utc_offset_hours()
+        upcoming_news_broker_times = []
+        for n_utc in news_utc_list:
+            n_broker = n_utc + timedelta(hours=offset_hours)
+            if n_broker >= broker_now - timedelta(minutes=NEWS_BLOCK_MINUTES_AFTER):
+                upcoming_news_broker_times.append(n_broker)
+        if not upcoming_news_broker_times: return None, None
+        upcoming_news_broker_times.sort()
+        next_news_broker = upcoming_news_broker_times[0]
+        minutes_to_news = (next_news_broker - broker_now).total_seconds() / 60.0
+        return next_news_broker, minutes_to_news
+    except Exception as e:
+        print(f"⚠️ [HÍRSZŰRŐ] get_next_high_impact_news_broker_time hiba: {e}")
+        return None, None
+
+def is_news_entry_blocked() -> tuple:
+    global utolso_hirsauro_push_ideje
+    tick = mt5.symbol_info_tick(MT5_SYMBOL)
+    if tick is None: return True, "⚠️ [MT5] Nincs tick adat!"
+        
+    t = datetime.fromtimestamp(tick.time, tz=timezone.utc).replace(tzinfo=None)
+    current_candle_str = t.replace(minute=(t.minute // 15) * 15, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M")
+
+    news_broker_dt, minutes_to_news = get_next_high_impact_news_broker_time()
+
+    if news_broker_dt is None or minutes_to_news is None:
+        reason = "⚠️ [KRITIKUS] Forex Factory XML naptár nem elérhető! Új pozíciók biztonsági okokból blokkolva!"
+        print(reason)
+        if utolso_hirsauro_push_ideje != current_candle_str:
+            send_notification("🚨 HÍRSZŰRŐ MEGHIBÁSODÁS", reason)
+            utolso_hirsauro_push_ideje = current_candle_str
+        return True, reason
+
+    is_before_news = (0.0 <= minutes_to_news <= NEWS_MONITOR_START_MINUTES)
+    is_after_news  = (-NEWS_BLOCK_MINUTES_AFTER <= minutes_to_news < 0.0)
+
+    if is_before_news or is_after_news:
+        news_str = news_broker_dt.strftime("%H:%M")
+        if is_before_news:
+            reason = f"Piros USD hír jön ({news_str}) | Hátralévő: {minutes_to_news:.1f} perc. (60 perces tiltósáv aktív!)"
+        else:
+            reason = f"Piros USD hír zajlik/zajlott ({news_str}) | Eltelt: {abs(minutes_to_news):.1f} perc. (Hír utáni 5 perces tiltósáv!)"
+            
+        print(f"🛑 [HÍRSZŰRŐ] {reason}")
+        if utolso_hirsauro_push_ideje != current_candle_str:
+            send_notification("🛑 Hírszűrő – Belépés Tiltva", f"{reason}\n━━━━━━━━━━━━━━━\nXAUUSD aktuális ár: {tick.bid:.2f}")
+            utolso_hirsauro_push_ideje = current_candle_str
+        return True, reason
+
+    return False, ""
+
+
+# ==============================================================================
+# HÍRSZŰRŐ: FUTÓ POZÍCIÓ MENEDZSELÉS
+# ==============================================================================
+class NewsPositionManager:
+    def __init__(self):
+        self._state: dict = {}
+    def has(self, ticket: int, action: str) -> bool:
+        return action in self._state.get(ticket, set())
+    def mark(self, ticket: int, action: str) -> None:
+        if ticket not in self._state:
+            self._state[ticket] = set()
+        self._state[ticket].add(action)
+    def clear(self, ticket: int) -> None:
+        self._state.pop(ticket, None)
+
+_news_pos_mgr = NewsPositionManager()
+
+def manage_open_position_near_news(pos, tick, account_info, current_spread: float, daily_pnl: float) -> None:
+    news_dt, minutes_to_news = get_next_high_impact_news_broker_time()
+
+    if news_dt is None or minutes_to_news is None or minutes_to_news > NEWS_MONITOR_START_MINUTES or minutes_to_news < -NEWS_BLOCK_MINUTES_AFTER:
+        return
+
+    ticket = pos.ticket
+    floating_pnl = pos.profit + pos.swap
+    pos_age_hours = (tick.time - pos.time) / 3600.0
+    is_young = pos_age_hours < NEWS_OLD_POSITION_HOURS
+    age_label = f"{'FIATAL' if is_young else 'ÖREG'} ({pos_age_hours:.1f}h)"
+
+    def modify_sl(new_sl: float, reason: str) -> bool:
+        new_sl = round(new_sl, 2)
+        if pos.sl == new_sl: return True
+        req = {"action": mt5.TRADE_ACTION_SLTP, "symbol": MT5_SYMBOL, "position": ticket, "sl": new_sl, "tp": pos.tp}
+        result = mt5.order_send(req)
+        if result.retcode == mt5.TRADE_RETCODE_DONE:
+            print(f"✅ [HÍRSZŰRŐ] SL módosítva: {pos.sl:.2f} → {new_sl:.2f} ({reason})")
+            send_notification(f"🛡️ Hírszűrő SL mód [{age_label}]", f"#{ticket} | Ok: {reason}\nPnL: ${floating_pnl:.2f}")
+            log_to_csv(f"NEWS_SL_MOD_{reason.replace(' ', '_').upper()}", tick.bid, 0.0, 0.0, "N/A", current_spread, 0.0, 0.0, account_info.balance, daily_pnl, ticket, pos.volume, new_sl, pos.tp)
+            return True
+        return False
+
+    def market_close(reason: str) -> bool:
+        close_price = tick.bid if pos.type == mt5.ORDER_TYPE_BUY else tick.ask
+        close_type  = mt5.ORDER_TYPE_SELL if pos.type == mt5.ORDER_TYPE_BUY else mt5.ORDER_TYPE_BUY
+        req = {"action": mt5.TRADE_ACTION_DEAL, "symbol": MT5_SYMBOL, "volume": pos.volume, "type": close_type, "position": ticket, "price": close_price, "deviation": 20, "magic": 123456, "comment": f"NEWS CLOSE: {reason}"}
+        result = mt5.order_send(req)
+        if result.retcode == mt5.TRADE_RETCODE_DONE:
+            print(f"🔴 [HÍRSZŰRŐ] Piaci zárás sikeres: {reason}")
+            send_notification(f"🔴 Hírszűrő Zárás [{age_label}]", f"#{ticket} | Ok: {reason}\nPnL: ${floating_pnl:.2f}")
+            log_to_csv("NEWS_MARKET_CLOSE", close_price, 0.0, 0.0, "N/A", current_spread, 0.0, 0.0, account_info.balance, daily_pnl, ticket, pos.volume, pos.sl, pos.tp, f"Hírszűrő zárás | {reason}")
+            _news_pos_mgr.mark(ticket, "force_close_executed")
+            return True
+        return False
+
+    if _news_pos_mgr.has(ticket, "force_close_executed"):
+        return
+
+    if is_young:
+        if minutes_to_news <= NEWS_FORCE_CLOSE_MINUTES:
+            market_close("FIATAL_SATUFEK_-15min")
+            return
+        if minutes_to_news <= NEWS_MONITOR_START_MINUTES:
+            if floating_pnl > 0 and not _news_pos_mgr.has(ticket, "profit_lock_set"):
+                profit_lock_sl = round(tick.bid - NEWS_YOUNG_PROFIT_LOCK_SL_DIST, 2) if pos.type == mt5.ORDER_TYPE_BUY else round(tick.ask + NEWS_YOUNG_PROFIT_LOCK_SL_DIST, 2)
+                if modify_sl(profit_lock_sl, "FIATAL_PROFIT_LOCK_-60min"):
+                    _news_pos_mgr.mark(ticket, "profit_lock_set")
+        if not _news_pos_mgr.has(ticket, "be_set") and not _news_pos_mgr.has(ticket, "profit_lock_set") and floating_pnl >= 0.0:
+            if modify_sl(pos.price_open, "FIATAL_BREAK_EVEN"):
+                _news_pos_mgr.mark(ticket, "be_set")
+    else:
+        if minutes_to_news <= NEWS_FORCE_CLOSE_MINUTES:
+            if _news_pos_mgr.has(ticket, "be_set"):
+                print(f"✅ [HÍRSZŰRŐ – ÖREG] BE aktív → Átengedve a híren! #{ticket}")
+                _news_pos_mgr.mark(ticket, "force_close_executed")
+            else:
+                market_close("ÖREG_VEDTELEN_VESZTESEG_-15min")
+            return
+        if minutes_to_news <= NEWS_MONITOR_START_MINUTES and floating_pnl >= 0.0 and not _news_pos_mgr.has(ticket, "be_set"):
+            if modify_sl(pos.price_open, "ÖREG_BREAK_EVEN_-60min"):
+                _news_pos_mgr.mark(ticket, "be_set")
+
+# ==============================================================================
+# FŐ BOT CIKLUS (v12.4)
+# ==============================================================================
 def main_bot_loop() -> None:
+    global utolso_push_gyertya_ideje, utolso_hirsauro_push_ideje, utolso_ai_monitor_push_ideje
     try:
         df_init = prepare_live_data()
         model, scaler = train_transformer_model(df_init)
@@ -375,29 +635,21 @@ def main_bot_loop() -> None:
 
     limites_ertesites_elküldve = False
     utolso_kötés_gyertya_ideje = ""
-    utolso_push_gyertya_ideje = ""
     utolso_cmd_kiiras_ideje = datetime.min
-
     eredeti_sl_memoria = {}
     eredeti_lot_memoria = {}
-
-    # Cooldown állapotok
     piheno_vege_idopont = None
     piheno_ok = ""
-
-    # Ticket memória
     aktív_trade_ticket_memoria = None
     utolso_risklock_log_ideje = datetime.min
 
     while True:
         try:
-            # --- HÉTVÉGE SZŰRŐ ---
             valos_ido = datetime.now()
             if valos_ido.weekday() in [5, 6]:
                 time.sleep(3600)
                 continue
 
-            # --- FTMO LIMIT ---
             limit_status, daily_pnl = check_ftmo_limits()
             if limit_status in ["ERROR", "LIMIT_REACHED"]:
                 if limit_status == "LIMIT_REACHED" and not limites_ertesites_elküldve:
@@ -407,16 +659,25 @@ def main_bot_loop() -> None:
                 continue
             limites_ertesites_elküldve = False
 
-            # --- ALAP ADATOK ---
             account_info = mt5.account_info()
             tick = mt5.symbol_info_tick(MT5_SYMBOL)
             if tick is None or account_info is None:
-                print("⚠️ [MT5] Kapcsolat hiba (tick vagy account_info None). Újrapróbálás 5mp múlva...")
                 time.sleep(5)
                 continue
 
-            # --- PÉNTEK VÉDELEM ---
-            friday_status = check_friday_close()
+            positions = mt5.positions_get(symbol=MT5_SYMBOL)
+            robot_positions = [p for p in positions if p.magic == 123456] if positions else []
+            jelenlegi_robot_poziciok_szama = len(robot_positions)
+
+            # --- 1. VÉDELEM: HÉTKÖZNAPI NAPVÉGI ZÁRÁS (Terminál 23:30 Hard Close) ---
+            daily_close_status = check_daily_close(jelenlegi_robot_poziciok_szama)
+            if daily_close_status != "NORMAL":
+                print(f"🛑 [NAPVÉGI VÉDELEM] Mód: {daily_close_status}. Új pozíció éjfélig tiltva.")
+                time.sleep(15)
+                continue
+
+            # --- 2. VÉDELEM: PÉNTEK ESTI HÉTVÉGI ZÁRÁS ELLENŐRZÉSE ---
+            friday_status = check_friday_close(jelenlegi_robot_poziciok_szama)
             if friday_status != "NORMAL":
                 print(f"🛑 [PÉNTEK VÉDELEM] Mód: {friday_status}. Új pozíció tiltva hétfőig.")
                 time.sleep(15)
@@ -427,162 +688,69 @@ def main_bot_loop() -> None:
             current_candle_time = t.replace(minute=(t.minute // 15) * 15, second=0, microsecond=0)
             current_candle_str = current_candle_time.strftime("%Y-%m-%d %H:%M")
 
-            # ==========================================================================
-            # POZÍCIÓ LEKÉRÉS ÉS TICKET MEMÓRIA KEZELÉS
-            # ==========================================================================
-            positions = mt5.positions_get(symbol=MT5_SYMBOL)
-            robot_positions = [p for p in positions if p.magic == 123456] if positions else []
-            jelenlegi_robot_poziciok_szama = len(robot_positions)
-
-            # --- ÚJRATANÍTÁS ---
             if datetime.now() - last_retrain >= timedelta(hours=RETRAIN_INTERVAL_HOURS):
-                if jelenlegi_robot_poziciok_szama == 0:  # ← Csak szabad állapotban tanít
+                if jelenlegi_robot_poziciok_szama == 0:
                     try:
                         df_retrain = prepare_live_data()
                         model, scaler = train_transformer_model(df_retrain)
                         last_retrain = datetime.now()
-                        send_notification("🔄 Újratanítás kész", "A Transformer sikeresen frissítette a piaci agyát.")
+                        send_notification("🔄 Újratanítás kész", "A Transformer frissítette az agyát.")
                     except Exception as e:
                         print(f"⚠️ [ÚJRATANÍTÁS] Hiba: {e}")
-                else:
-                    print("⏭️ [RETRAIN] Újratanítás elhalasztva – pozíció fut!")
 
-            # Futó pozíció regisztrálása a memóriába
             if jelenlegi_robot_poziciok_szama > 0:
                 if aktív_trade_ticket_memoria is None:
                     aktív_trade_ticket_memoria = robot_positions[0].ticket
-                    print(f"📦 [MEMÓRIA] Futó pozíció regisztrálva! Ticket: #{aktív_trade_ticket_memoria}")
 
-            # ==========================================================================
-            # POZÍCIÓ LEZÁRÁS DETEKTÁLÁSA — JAVÍTOTT ÉJFÉLI + SZERVERIDŐ VERZIÓ
-            # ==========================================================================
             elif jelenlegi_robot_poziciok_szama == 0 and aktív_trade_ticket_memoria is not None:
                 lezart_ticket = aktív_trade_ticket_memoria
-                print(f"\n💥 [DETEKTÁLÁS] A #{lezart_ticket} pozíció lezárult!")
-
                 time.sleep(1.5)
-
                 realizalt_pnl = 0.0
                 zaras_oka = "ISMERETLEN"
-
-                # 🚨 FIX: A helyi idő helyett a tick szerveridejét használjuk, és kitágítjuk 30 percre
                 server_time_now = datetime.fromtimestamp(tick.time, tz=timezone.utc).replace(tzinfo=None)
-                server_time_past = server_time_now - timedelta(minutes=30)
-
-                history_deals = mt5.history_deals_get(server_time_past, server_time_now)
-                
+                history_deals = mt5.history_deals_get(server_time_now - timedelta(minutes=30), server_time_now)
                 if history_deals:
-                    robot_deals = [d for d in history_deals if d.magic == 123456 and d.ticket == lezart_ticket]
-                    if not robot_deals:
-                        robot_deals = [d for d in history_deals if d.magic == 123456 and d.position_id == lezart_ticket]
-
+                    robot_deals = [d for d in history_deals if d.magic == 123456 and (d.ticket == lezart_ticket or d.position_id == lezart_ticket)]
                     if robot_deals:
-                        last_deal = robot_deals[-1]
-                        realizalt_pnl = last_deal.profit + last_deal.commission + last_deal.swap
-                        comment_lower = last_deal.comment.lower() if last_deal.comment else ""
-                        
-                        if "tp" in comment_lower or "take profit" in comment_lower:
-                            zaras_oka = "TP"
-                        elif "sl" in comment_lower or "stop loss" in comment_lower:
-                            zaras_oka = "SL"
-                        else:
-                            zaras_oka = "TP_VAGY_PROFIT" if realizalt_pnl > 0.0 else "SL_VAGY_VESZTES"
-                        
-                        print(f"📊 [ZÁRÁS] Ticket: #{lezart_ticket} | PnL: ${realizalt_pnl:.2f} | Ok: {zaras_oka}")
-                    else:
-                        zaras_oka = "HISTORY_HIBA_FALLBACK_SL"
-                        print(f"⚠️ [ZÁRÁS] Ticket nem található a lekért history-ban! Biztonsági SL mód.")
-                else:
-                    zaras_oka = "HISTORY_ÜRES_FALLBACK_SL"
-                    print(f"⚠️ [ZÁRÁS] A history lekérés üresen tért vissza! Biztonsági SL mód.")
+                        realizalt_pnl = robot_deals[-1].profit + robot_deals[-1].commission + robot_deals[-1].swap
+                        comment_lower = robot_deals[-1].comment.lower() if robot_deals[-1].comment else ""
+                        zaras_oka = "TP" if "tp" in comment_lower else "SL" if "sl" in comment_lower else "NEWS_CLOSE" if "news" in comment_lower else "TP_VAGY_PROFIT" if realizalt_pnl > 0.0 else "SL_VAGY_VESZTES"
 
-                # CSV naplózás
-                esemeny_tipus = "TRADE_CLOSE_PROFIT" if realizalt_pnl > 0.0 else "TRADE_CLOSE_LOSS"
-                lezaraskori_lot = eredeti_lot_memoria.get(lezart_ticket, 0.04)
+                log_to_csv("TRADE_CLOSE_PROFIT" if realizalt_pnl > 0.0 else "TRADE_CLOSE_LOSS", tick.bid, 0.0, 0.0, "N/A", current_spread, 0.0, 0.0, account_info.balance, realizalt_pnl, lezart_ticket, eredeti_lot_memoria.get(lezart_ticket, 0.06), comment=f"Zárás oka: {zaras_oka}")
                 
-                log_to_csv(
-                    event_type=esemeny_tipus,
-                    price=tick.bid,
-                    long_prob=0.0, short_prob=0.0, trend="N/A",
-                    spread=current_spread, atr=0.0, volume=0.0,
-                    balance=account_info.balance,
-                    pnl=realizalt_pnl,
-                    ticket=lezart_ticket,
-                    lot=lezaraskori_lot,
-                    comment=f"Zárás oka: {zaras_oka} | Nettó PnL: ${realizalt_pnl:.2f}"
-                )
-
-                # Cooldown döntés – minden zárás után 1 óra pihenő
-                piheno_vege_idopont = datetime.utcnow() + timedelta(hours=1)
-                feloldas_str = piheno_vege_idopont.strftime('%H:%M:%S')
-
-                if zaras_oka == "TP" or (zaras_oka == "TP_VAGY_PROFIT" and realizalt_pnl > 0.0):
-                    piheno_ok = "TP"
-                    print(f"✅ [COOLDOWN] TP/Profit zárás! 1 ÓRÁS pihenő. Feloldás: {feloldas_str}")
+                if zaras_oka != "NEWS_CLOSE":
+                    piheno_vege_idopont = datetime.utcnow() + timedelta(hours=1)
+                    piheno_ok = "TP" if realizalt_pnl > 0.0 else "SL"
+                    kezdodes_str = datetime.now().strftime('%H:%M:%S')
+                    vege_str = (datetime.now() + timedelta(hours=1)).strftime('%H:%M:%S')
+                    
                     send_notification(
-                        "✅ 1 Órás Pihenő – TP Zárás",
-                        f"Profitos zárás (ok: {zaras_oka})\n"
-                        f"Realizált PnL: ${realizalt_pnl:.2f}\n"
-                        f"Bot pihen 1 órát. Feloldás: {feloldas_str}"
-                    )
-                else:
-                    piheno_ok = "SL"
-                    print(f"🚨 [COOLDOWN] Védelmi zárolás! 1 ÓRÁS passzív mód. Feloldás: {feloldas_str}")
-                    send_notification(
-                        "🚨 1 Órás Cooldown – SL / Védelmi Zárás",
-                        f"Veszteséges vagy bizonytalan zárás (ok: {zaras_oka})\n"
-                        f"Realizált PnL: ${realizalt_pnl:.2f}\n"
-                        f"Bot passzív. Feloldás: {feloldas_str}"
+                        f"⏸️ Cooldown elindult — {piheno_ok}", 
+                        f"Pozíció lezárult (Ok: {zaras_oka}) | PnL: ${realizalt_pnl:.2f}\n━━━━━━━━━━━━━━━\n🎬 Kezdete: {kezdodes_str}\n🏁 Vége: {vege_str}"
                     )
 
+                _news_pos_mgr.clear(lezart_ticket)
                 aktív_trade_ticket_memoria = None
                 eredeti_lot_memoria.pop(lezart_ticket, None)
 
-            # SL-követő memória takarítás
-            aktiv_ticketek = {p.ticket for p in robot_positions}
-            lezart_ticketek = [tk for tk in eredeti_sl_memoria if tk not in aktiv_ticketek]
-            for lezart in lezart_ticketek:
-                del eredeti_sl_memoria[lezart]
-
-            # ==========================================================================
-            # COOLDOWN BLOKK
-            # ==========================================================================
             if piheno_vege_idopont is not None:
-                if datetime.now() < piheno_vege_idopont:
-                    hatralevo = piheno_vege_idopont - datetime.now()
-                    percek = int(hatralevo.total_seconds() // 60)
-                    masodpercek = int(hatralevo.total_seconds() % 60)
-                    print(f"⏸️ [COOLDOWN – {piheno_ok}] Még {percek}p {masodpercek}s van hátra.")
-
-                    if utolso_push_gyertya_ideje != current_candle_str:
-                        send_notification(
-                            f"⏸️ Cooldown aktív — {current_candle_str}",
-                            f"A bot pihen ({piheno_ok} után).\n"
-                            f"Feloldás: {piheno_vege_idopont.strftime('%H:%M:%S')}\n"
-                            f"Még hátra: {percek}p {masodpercek}s\n"
-                            f"XAUUSD Ár: {tick.bid:.2f} | Spread: {current_spread:.1f}"
-                        )
-                        utolso_push_gyertya_ideje = current_candle_str
-
+                if datetime.utcnow() < piheno_vege_idopont:
                     time.sleep(15)
                     continue
                 else:
-                    print(f"✅ [COOLDOWN lejárt] A(z) {piheno_ok} pihenő véget ért. Bot újra aktív!")
-                    send_notification(
-                        "✅ Cooldown lejárt",
-                        f"A(z) {piheno_ok} utáni kényszerpihenő véget ért.\n"
-                        f"A bot újra aktívan figyel."
-                    )
                     piheno_vege_idopont = None
-                    piheno_ok = ""
 
             # ==========================================================================
-            # 1. HELYZET: NINCS POZÍCIÓ → JEL KERESÉS + PUSH MONITOR
+            # 1. HELYZET: NINCS POZÍCIÓ → JEL KERESÉS + NYITÁS COOLDOWN
             # ==========================================================================
             if jelenlegi_robot_poziciok_szama == 0:
-
+                uj_nyitas_engedelyezve = True
                 if utolso_kötés_gyertya_ideje == current_candle_str:
-                    time.sleep(10)
+                    uj_nyitas_engedelyezve = False
+
+                entry_blocked, block_reason = is_news_entry_blocked()
+                if entry_blocked:
+                    time.sleep(15)
                     continue
 
                 df_live = prepare_live_data()
@@ -591,111 +759,61 @@ def main_bot_loop() -> None:
                 if len(df_live) >= LOOKBACK:
                     last_scaled = scaler.transform(df_live[features].values[-LOOKBACK:])
                     prediction = model.predict(np.array([last_scaled]), verbose=0)[0][0]
-
                     long_probability = float(prediction)
                     short_probability = 1.0 - long_probability
                     trend_direction = get_hibrid_trend_direction(MT5_SYMBOL)
-                    spread_status = "TÁG (BLOKKOLVA)" if spread_too_wide else f"{current_spread:.1f} pont"
 
-                    if utolso_push_gyertya_ideje != current_candle_str:
+                    if datetime.now() - utolso_ai_monitor_push_ideje >= timedelta(hours=1):
                         send_notification(
-                            f"📊 AI Monitor — {current_candle_str}",
-                            f"🟡 XAUUSD Ár: {tick.bid:.2f}\n"
-                            f"🟢 AI LONG:  {long_probability * 100:.2f}%\n"
-                            f"🔴 AI SHORT: {short_probability * 100:.2f}%\n"
-                            f"📐 Trendirány: {trend_direction}\n"
-                            f"⚖️ Spread: {spread_status}\n"
-                            f"⏸️ Cooldown: Nincs\n\n"
-                            f"🎯 Küszöb: {LONG_THRESHOLD * 100:.1f}% (EMA egyezés szükséges)"
+                            f"📊 AI Órás Jelentés — {datetime.now().strftime('%H:%M')}", 
+                            f"🟢 LONG esély: {long_probability*100:.1f}%\n🔴 SHORT esély: {short_probability*100:.1f}%\n📐 Trendirány: {trend_direction}\n💰 XAUUSD ár: {tick.bid:.2f}"
                         )
-                        print(f"📱 [PUSH] Monitor kiküldve. L: {long_probability*100:.1f}% | S: {short_probability*100:.1f}%")
-                        utolso_push_gyertya_ideje = current_candle_str
+                        utolso_ai_monitor_push_ideje = datetime.now()
 
-                    mostani_ido = datetime.now()
-                    if mostani_ido - utolso_cmd_kiiras_ideje >= timedelta(minutes=5):
-                        print(
-                            f"🔍 [CMD] {current_candle_str} | Ár: {tick.bid:.2f} | "
-                            f"L: {long_probability*100:.1f}% | S: {short_probability*100:.1f}% | "
-                            f"Trend: {trend_direction} | Spread: {current_spread:.1f}"
-                        )
-                        utolso_cmd_kiiras_ideje = mostani_ido
+                    if datetime.now() - utolso_cmd_kiiras_ideje >= timedelta(minutes=5):
+                        print(f"🔍 [CMD] {current_candle_str} | L: {long_probability*100:.1f}% | S: {short_probability*100:.1f}% | Trend: {trend_direction}")
+                        utolso_cmd_kiiras_ideje = datetime.now()
 
                     if not spread_too_wide:
                         fix_teszt_lot = 0.06
 
-                        if long_probability >= LONG_THRESHOLD and trend_direction == "LONG":
-                            print(f"\n🚀 [LONG JEL] AI: {long_probability*100:.1f}% | Trend: LONG")
-                            nyitas_sikeres, nyitasi_sl, nyitasi_tp = open_position(
-                                mt5.ORDER_TYPE_BUY, tick.ask, df_live["ATR"].iloc[-1], fix_teszt_lot,
-                                long_prob=long_probability, short_prob=short_probability,
-                                trend=trend_direction
-                            )
+                        if long_probability >= LONG_THRESHOLD and trend_direction == "LONG" and uj_nyitas_engedelyezve:
+                            print(f"\n🚀 [LONG JEL] AI Nyitás...")
+                            nyitas_sikeres, nyitasi_sl, nyitasi_tp = open_position(mt5.ORDER_TYPE_BUY, tick.ask, df_live["ATR"].iloc[-1], fix_teszt_lot, long_prob=long_probability, short_prob=short_probability, trend=trend_direction)
                             if nyitas_sikeres:
                                 time.sleep(0.5)
-                                fresh_positions = mt5.positions_get(symbol=MT5_SYMBOL)
-                                fresh_robot_pos = [p for p in fresh_positions if p.magic == 123456] if fresh_positions else []
-                                fresh_ticket = fresh_robot_pos[0].ticket if fresh_robot_pos else None
-                                if fresh_ticket:
-                                    eredeti_lot_memoria[fresh_ticket] = fix_teszt_lot
-                                log_to_csv(
-                                    "TRADE_OPEN", tick.ask, long_probability, short_probability,
-                                    trend_direction, current_spread, df_live["ATR"].iloc[-1],
-                                    df_live["volume"].iloc[-1], account_info.balance, daily_pnl,
-                                    ticket=fresh_ticket, lot=fix_teszt_lot,
-                                    sl=nyitasi_sl, tp=nyitasi_tp,
-                                    comment="Nyitás: LONG"
-                                )
+                                fresh_p = mt5.positions_get(symbol=MT5_SYMBOL)
+                                fresh_r = [p for p in fresh_p if p.magic == 123456] if fresh_p else []
+                                if fresh_r: eredeti_lot_memoria[fresh_r[0].ticket] = fix_teszt_lot
                                 utolso_kötés_gyertya_ideje = current_candle_str
 
-                        elif short_probability >= SHORT_THRESHOLD and trend_direction == "SHORT":
-                            print(f"\n🚀 [SHORT JEL] AI: {short_probability*100:.1f}% | Trend: SHORT")
-                            nyitas_sikeres, nyitasi_sl, nyitasi_tp = open_position(
-                                mt5.ORDER_TYPE_SELL, tick.bid, df_live["ATR"].iloc[-1], fix_teszt_lot,
-                                long_prob=long_probability, short_prob=short_probability,
-                                trend=trend_direction
-                            )
+                        elif short_probability >= SHORT_THRESHOLD and trend_direction == "SHORT" and uj_nyitas_engedelyezve:
+                            print(f"\n🚀 [SHORT JEL] AI Nyitás...")
+                            nyitas_sikeres, nyitasi_sl, nyitasi_tp = open_position(mt5.ORDER_TYPE_SELL, tick.bid, df_live["ATR"].iloc[-1], fix_teszt_lot, long_prob=long_probability, short_prob=short_probability, trend=trend_direction)
                             if nyitas_sikeres:
                                 time.sleep(0.5)
-                                fresh_positions = mt5.positions_get(symbol=MT5_SYMBOL)
-                                fresh_robot_pos = [p for p in fresh_positions if p.magic == 123456] if fresh_positions else []
-                                fresh_ticket = fresh_robot_pos[0].ticket if fresh_robot_pos else None
-                                if fresh_ticket:
-                                    eredeti_lot_memoria[fresh_ticket] = fix_teszt_lot
-                                log_to_csv(
-                                    "TRADE_OPEN", tick.bid, long_probability, short_probability,
-                                    trend_direction, current_spread, df_live["ATR"].iloc[-1],
-                                    df_live["volume"].iloc[-1], account_info.balance, daily_pnl,
-                                    ticket=fresh_ticket, lot=fix_teszt_lot,
-                                    sl=nyitasi_sl, tp=nyitasi_tp,
-                                    comment="Nyitás: SHORT"
-                                )
+                                fresh_p = mt5.positions_get(symbol=MT5_SYMBOL)
+                                fresh_r = [p for p in fresh_p if p.magic == 123456] if fresh_p else []
+                                if fresh_r: eredeti_lot_memoria[fresh_r[0].ticket] = fix_teszt_lot
                                 utolso_kötés_gyertya_ideje = current_candle_str
-
-                else:
-                    print(f"⚠️ Nincs elég adat az AI-hoz (kapott: {len(df_live)} gyertya)")
-                    if utolso_push_gyertya_ideje != current_candle_str:
-                        send_notification(
-                            f"⚠️ AI Monitor — {current_candle_str}",
-                            f"XAUUSD Ár: {tick.bid:.2f}\n"
-                            f"Figyelem: Nem volt elég adat az AI-hoz!\n"
-                            f"Spread: {current_spread:.1f} pont"
-                        )
-                        utolso_push_gyertya_ideje = current_candle_str
+                                
+                        elif (long_probability >= LONG_THRESHOLD or short_probability >= SHORT_THRESHOLD) and not uj_nyitas_engedelyezve:
+                            print(f"⏸️ [GYERTYA COOLDOWN] Már volt kötés ebben a gyertyában. Blokkolva.")
 
                 time.sleep(15)
 
             # ==========================================================================
-            # 2. HELYZET: VAN POZÍCIÓ → 50% RISK LOCK
+            # 2. HELYZET: VAN POZÍCIÓ → HÍRSZŰRŐ + 50% RISK LOCK
             # ==========================================================================
             else:
                 pos = robot_positions[0]
+                try:
+                    manage_open_position_near_news(pos, tick, account_info, current_spread, daily_pnl)
+                except Exception as e:
+                    print(f"⚠️ [HÍRSZŰRŐ MANAGER] Hiba: {e}")
 
-                if pos.ticket not in eredeti_sl_memoria:
-                    if pos.sl > 0:
-                        eredeti_sl_memoria[pos.ticket] = pos.sl
-                        print(f"📝 [SL MEMÓRIA] #{pos.ticket} eredeti SL rögzítve: {pos.sl:.2f}")
-                    else:
-                        print(f"⚠️ [SL MEMÓRIA] #{pos.ticket} pozíciónak nincs SL-je!")
+                if pos.ticket not in eredeti_sl_memoria and pos.sl > 0:
+                    eredeti_sl_memoria[pos.ticket] = pos.sl
 
                 if pos.ticket in eredeti_sl_memoria:
                     rogzitett_eredeti_sl = eredeti_sl_memoria[pos.ticket]
@@ -704,61 +822,20 @@ def main_bot_loop() -> None:
                     if pos.type == mt5.ORDER_TYPE_BUY:
                         rrr_celara = pos.price_open + eredeti_kockazat
                         uj_sl = round(pos.price_open - (eredeti_kockazat * 0.5), 2)
-                        aktualis_ar = tick.bid
-                        celara_elert = aktualis_ar >= rrr_celara
+                        celara_elert = tick.bid >= rrr_celara
                         vedohalo_mar_aktiv = pos.sl >= uj_sl
                     else:
                         rrr_celara = pos.price_open - eredeti_kockazat
                         uj_sl = round(pos.price_open + (eredeti_kockazat * 0.5), 2)
-                        aktualis_ar = tick.ask
-                        celara_elert = aktualis_ar <= rrr_celara
+                        celara_elert = tick.ask <= rrr_celara
                         vedohalo_mar_aktiv = pos.sl <= uj_sl
 
                     if celara_elert and not vedohalo_mar_aktiv:
-                        print(f"\n🛡️ [RISK LOCK] 1:1 RRR elérve! SL: {pos.sl:.2f} → {uj_sl:.2f}")
-                        modify_request = {
-                            "action": mt5.TRADE_ACTION_SLTP,
-                            "symbol": MT5_SYMBOL,
-                            "position": pos.ticket,
-                            "sl": uj_sl,
-                            "tp": pos.tp,
-                        }
-                        modify_result = mt5.order_send(modify_request)
-                        if modify_result.retcode == mt5.TRADE_RETCODE_DONE:
-                            print("✅ [RISK LOCK] SL sikeresen módosítva!")
-                            send_notification(
-                                "✅ 50% Risk Védőháló aktiválva!",
-                                f"#{pos.ticket} | Nyitóár: {pos.price_open:.2f}\n"
-                                f"Eredeti SL: {rogzitett_eredeti_sl:.2f} → Új SL: {uj_sl:.2f}\n"
-                                f"TP változatlan: {pos.tp:.2f}"
-                            )
-                            log_to_csv(
-                                event_type="50%_RISK_LOCKED",
-                                price=aktualis_ar,
-                                long_prob=0.0, short_prob=0.0, trend="N/A",
-                                spread=current_spread, atr=0.0, volume=0.0,
-                                balance=account_info.balance,
-                                pnl=daily_pnl, ticket=pos.ticket, lot=pos.volume,
-                                sl=uj_sl, tp=pos.tp,
-                                comment="Stop Loss módosítva 50%-ra (1:1 RRR elérése után)"
-                            )
-                        else:
-                            print(f"❌ [RISK LOCK] Módosítás sikertelen! {modify_result.comment}")
-                            send_notification(
-                                "❌ Risk Lock Hiba!",
-                                f"SL módosítás meghiúsult! #{pos.ticket}\n"
-                                f"Bróker: {modify_result.comment}"
-                            )
-                    elif vedohalo_mar_aktiv:
-                        print(f"🛡️ [RISK LOCK] Már aktív (#{pos.ticket}, SL: {pos.sl:.2f}).")
-                    else:
-                        mostani_ido = datetime.now()
-                        if mostani_ido - utolso_risklock_log_ideje >= timedelta(minutes=1):
-                            print(
-                                f"⏳ [RISK LOCK] Várás... Ár: {aktualis_ar:.2f} | "
-                                f"Cél: {rrr_celara:.2f} | Hiányzik: {abs(rrr_celara - aktualis_ar):.2f}"
-                            )
-                            utolso_risklock_log_ideje = mostani_ido
+                        req = {"action": mt5.TRADE_ACTION_SLTP, "symbol": MT5_SYMBOL, "position": pos.ticket, "sl": uj_sl, "tp": pos.tp}
+                        res = mt5.order_send(req)
+                        if res.retcode == mt5.TRADE_RETCODE_DONE:
+                            send_notification("✅ 50% Risk Lock Aktiválva!", f"#{pos.ticket} SL biztosítva 50%-os kockázaton.")
+                            log_to_csv("50%_RISK_LOCKED", tick.bid, 0.0, 0.0, "N/A", current_spread, 0.0, 0.0, account_info.balance, daily_pnl, pos.ticket, pos.volume, uj_sl, pos.tp)
 
                 time.sleep(3)
 
@@ -766,16 +843,20 @@ def main_bot_loop() -> None:
             print(f"⚠️ [HIBA] Fő ciklusban: {e}")
             time.sleep(5)
 
-
 if __name__ == "__main__":
-    if not mt5.initialize():
+    if not mt5.initialize(): 
+        print("❌ [MT5] Inicializációs hiba!")
         exit()
     mt5.symbol_select(MT5_SYMBOL, True)
+    
+    # 🔥 INDÍTÁSI ÜZENET VISSZALAPATOLVA A V12.4 STRUKTÚRA JELLEMZŐIVEL:
     send_notification(
-        "🤖 v11.6 Bot Elindítva",
-        "Transformer + Auditált hibajavítások (v11.6)\n"
-        "✅ Éjféli szerveridő alapú history fix\n"
-        "✅ Szigorított profit-cooldown kapu\n"
-        "✅ Golyóálló loop indentation"
+        "🤖 v12.4 Bot Elindítva",
+        "Transformer + Tűpontos Hírszűrő (v12.4)\n"
+        "✅ XML Cache Védelem (Kitiltás elleni 15p TTL)\n"
+        "✅ Hétköznapi Napvégi Hard Close (Terminál 23:30)\n"
+        "✅ 22:30 és 23:30 között csak pozícióvédelem fut\n"
+        "✅ Péntek esti hétvégi kényszerzárás\n"
+        "✅ Spam-szűrt órás AI jelentés és fix Cooldown Push"
     )
     main_bot_loop()
